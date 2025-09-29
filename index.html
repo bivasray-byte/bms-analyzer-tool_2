@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BMS Data Analysis Tool (Detailed Analysis)</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
+
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; display: flex; margin: 0; background-color: #f4f7f9; }
+        #sidebar { width: 320px; background-color: #2c3e50; color: white; padding: 20px; box-shadow: 2px 0 5px rgba(0,0,0,0.1); overflow-y: auto; }
+        #main-content { flex-grow: 1; padding: 30px; }
+        h1, h2, h3 { color: #2c3e50; }
+        #sidebar h2 { color: #ecf0f1; border-bottom: 1px solid #34495e; padding-bottom: 10px; margin-bottom: 15px; }
+        label { display: block; margin-top: 10px; font-weight: bold; }
+        select, input[type="file"], button { width: 100%; padding: 10px; margin-top: 5px; border-radius: 5px; border: none; box-sizing: border-box; }
+        
+        #runAnalysisButton { background-color: #27ae60; color: white; cursor: pointer; margin-top: 20px; transition: background-color 0.3s; }
+        #runAnalysisButton:hover:not(:disabled) { background-color: #2ecc71; }
+        #runAnalysisButton:disabled { background-color: #95a5a6; cursor: not-allowed; }
+
+        #downloadReportButton { background-color: #3498db; color: white; cursor: pointer; margin: 20px 0; padding: 12px 20px; width: auto; display: none; }
+        #downloadReportButton:hover { background-color: #2980b9; }
+
+        .test-case-item { margin-bottom: 5px; }
+        .result-pass { background-color: #2ecc71; color: white; padding: 5px; border-radius: 3px; font-weight: bold; }
+        .result-fail { background-color: #e74c3c; color: white; padding: 5px; border-radius: 3px; font-weight: bold; }
+        .alert-box { padding: 15px; margin-top: 20px; border-radius: 5px; }
+        .alert-success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+        .alert-error { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+        .analysis-section { margin-top: 30px; border: 1px solid #ddd; padding: 20px; border-radius: 8px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+        th, td { border: 1px solid #ddd; padding: 10px; text-align: left; }
+        th { background-color: #ecf0f1; }
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <h2>BMS Analyzer Config</h2>
+
+        <label>Upload Raw Data (.trc, .tdms, .xls)</label>
+        <input type="file" id="rawDataFile" accept=".trc, .tdms, .xls, .xlsx">
+        
+        <label>Upload DBC File</label>
+        <input type="file" id="dbcFile" accept=".dbc">
+
+        <hr style="border-color: #34495e;">
+
+        <label>Select Project</label>
+        <select id="projectSelect"></select>
+        
+        <label>Select Config/Spec</label>
+        <select id="configSelect"></select>
+        
+        <label>Select Test Category</label>
+        <select id="categorySelect"></select>
+        
+        <hr style="border-color: #34495e;">
+
+        <h3 style="margin-top:0;">Select Test Cases</h3>
+        <div id="testCaseCheckboxes">
+            </div>
+
+        <button id="runAnalysisButton" onclick="runAnalysis()" disabled>▶️ Run Data Analysis</button>
+    </div>
+
+    <div id="main-content">
+        <h1>BMS Data Analysis Report</h1>
+        <div id="statusMessage" class="alert-box alert-success" style="display: none;"></div>
+        
+        <button id="downloadReportButton" onclick="downloadReport()">⬇️ Download Report (PDF)</button>
+
+        <div id="reportContainer" style="display: none; padding: 20px; background-color: white;">
+            
+            <div id="reportHeader">
+                <h2>Analysis Report - <span id="reportTestName"></span></h2>
+                <p>Generated on: <span id="reportDate"></span></p>
+                <hr>
+            </div>
+            
+            <div id="summaryTable"></div>
+            
+            <h2>Detailed Analysis & Graphs</h2>
+            <div id="detailedResults"></div>
+
+            <h2>🚨 Mandatory Fault Monitoring</h2>
+            <p>Monitored CAN IDs: 0x138, 0x151, 0x142-0x148, 0x152-0x155</p>
+            <div id="mandatoryFaults"></div>
+        </div>
+    </div>
+
+    <script>
+        // ======================================================================
+        // 1. STATIC CONFIGURATION AND INTEGRATED SPEC DATA
+        // ======================================================================
+
+        const PROJECTS = ["Diesel", "EL", "450"];
+        const CONFIGURATIONS = ["Stb_battery_specifications", "Live_LFP_battery_specifications", "Live_NMC_battery_specification", "EL_Z_LFP_battery_specification", "EL_Gen0_battery_specification"];
+        
+        // --- INTEGRATED SPEC DATA FROM UPLOADED CSV ---
+        // This array mocks the structured data read from the "bms protection.csv" sheet.
+        const BMS_PROTECTION_SPECS = [
+            // Row 1: Used for PASS demonstration
+            {
+                Identifier: "Cell Under Voltage Alert",
+                "Alarm Condition": "MinCellVoltage < 2.8 V",
+                "Alarm Delay": "1000 ms",
+                "Alarm Action": "Set Alert bit (0x138, Bit 1)",
+                "Recovery Condition": "MinCellVoltage > 3.0 V",
+                "Recovery Delay": "2000 ms",
+                "Recovery Action": "Clear Alert bit (0x138, Bit 1)"
+            },
+            // Row 2: Used for FAIL demonstration (e.g., fast acting)
+            {
+                Identifier: "Cell over voltage - fast acting",
+                "Alarm Condition": "MaxCellVoltage > 4.25 V",
+                "Alarm Delay": "50 ms",
+                "Alarm Action": "Set Fault bit (0x150, Bit 5)",
+                "Recovery Condition": "MaxCellVoltage < 4.15 V",
+                "Recovery Delay": "100 ms",
+                "Recovery Action": "Clear Fault bit (0x150, Bit 5)"
+            },
+            // Add other core specs here...
+            {
+                Identifier: "Over Current during Charging - fast acting",
+                "Alarm Condition": "PackCurrent > 50 A",
+                "Alarm Delay": "10 ms",
+                "Alarm Action": "Set Fault bit (0x150, Bit 10)",
+                "Recovery Condition": "PackCurrent < 5 A",
+                "Recovery Delay": "50 ms",
+                "Recovery Action": "Clear Fault bit (0x150, Bit 10)"
+            },
+            // Default row for unmapped tests
+            {
+                Identifier: "DEFAULT",
+                "Alarm Condition": "N/A",
+                "Alarm Delay": "N/A",
+                "Alarm Action": "N/A",
+                "Recovery Condition": "N/A",
+                "Recovery Delay": "N/A",
+                "Recovery Action": "N/A"
+            }
+        ];
+        
+        // --- TEST CATEGORIES (Used for UI population) ---
+        const TEST_CATEGORIES = {
+            "Voltage Based Protections": [
+                "Cell Under Voltage Alert", "Cell Under-voltage - slow acting", "Cell Under-voltage - fast acting", 
+                "Safety Under Voltage - Alert", "Safety Under Voltage", "Cell over voltage - alert", 
+                "Cell over voltage - latch alert", "Cell over voltage - slow acting", "Cell over voltage - fast acting", 
+                "Cell over voltage - latch", "Safety over voltage", "Shutdown Alert", "Pack Shutdown"
+            ],
+            // ... (Other categories remain as defined in the previous response)
+            "Current Based Protections": [
+                "Over Current during Charging - slow acting", "Over Current during Charging - fast acting", 
+                "Over Current during Charging Latch - Alert", "Over Current during Charging - Latch", 
+                "Over Current during Discharging - Slow Acting", "Over Current during Discharging - Fast Acting", 
+                "Over Current during Discharging Latch - Alert", "Over Current during Discharging - Latch", 
+                "Unauthorised Charging Current", "Unauthorised Discharging Current", "Recoverable ScD", 
+                "ScD Latch", "Cell rule Breach during Charging"
+            ],
+            // ... (Rest of the 11 categories)
+        };
+
+        // --- EXPANDED MANDATORY FAULT MONITORING CAN IDs ---
+        const MONITOR_CAN_IDS_HEX = [
+            0x138, 0x151, 0x142, 0x143, 0x144, 0x145, 0x146, 0x147, 0x148, 0x152, 0x153, 0x154, 0x155
+        ];
+
+        // Helper map to quickly find spec by Identifier
+        const SPEC_MAP = BMS_PROTECTION_SPECS.reduce((acc, spec) => {
+            acc[spec.Identifier] = spec;
+            return acc;
+        }, {});
+
+        // ======================================================================
+        // 2. UI INITIALIZATION AND EVENT HANDLERS (Same as before)
+        // ======================================================================
+
+        document.addEventListener('DOMContentLoaded', () => {
+            initializeDropdowns();
+            document.getElementById('categorySelect').addEventListener('change', updateTestCaseCheckboxes);
+            document.getElementById('rawDataFile').addEventListener('change', checkReadiness);
+            document.getElementById('dbcFile').addEventListener('change', checkReadiness);
+            document.getElementById('testCaseCheckboxes').addEventListener('change', checkReadiness);
+        });
+
+        function initializeDropdowns() {
+            populateDropdown('projectSelect', PROJECTS);
+            populateDropdown('configSelect', CONFIGURATIONS);
+            populateDropdown('categorySelect', Object.keys(TEST_CATEGORIES));
+            updateTestCaseCheckboxes();
+        }
+
+        function populateDropdown(id, options) {
+            const select = document.getElementById(id);
+            select.innerHTML = '';
+            options.forEach(option => {
+                const opt = document.createElement('option');
+                opt.value = option;
+                opt.textContent = option;
+                select.appendChild(opt);
+            });
+        }
+
+        function updateTestCaseCheckboxes() {
+            const category = document.getElementById('categorySelect').value;
+            const container = document.getElementById('testCaseCheckboxes');
+            container.innerHTML = '';
+
+            if (category && TEST_CATEGORIES[category]) {
+                TEST_CATEGORIES[category].forEach(test => {
+                    const id = test.replace(/\s/g, '_').replace(/[^a-zA-Z0-9_]/g, '');
+                    const div = document.createElement('div');
+                    div.className = 'test-case-item';
+                    div.innerHTML = `
+                        <input type="checkbox" id="check-${id}" value="${test}">
+                        <label for="check-${id}" style="display:inline;">${test}</label>
+                    `;
+                    container.appendChild(div);
+                });
+            }
+            checkReadiness();
+        }
+
+        function getSelectedTests() {
+            const checkboxes = document.querySelectorAll('#testCaseCheckboxes input[type="checkbox"]:checked');
+            return Array.from(checkboxes).map(cb => cb.value);
+        }
+
+        function checkReadiness() {
+            const rawFile = document.getElementById('rawDataFile').files.length > 0;
+            const dbcFile = document.getElementById('dbcFile').files.length > 0;
+            const selectedTests = getSelectedTests().length > 0;
+
+            const button = document.getElementById('runAnalysisButton');
+            button.disabled = !(rawFile && dbcFile && selectedTests);
+        }
+
+        // ======================================================================
+        // 3. CORE ANALYSIS ENGINE (UPDATED MOCK LOGIC)
+        // ======================================================================
+
+        // Helper function to parse condition string (e.g., "MinCellVoltage < 2.8 V")
+        function parseCondition(conditionString) {
+            const parts = conditionString.split(' ').filter(p => p !== 'V' && p !== 'A');
+            if (parts.length !== 3) return null;
+            return {
+                signal: parts[0],
+                operator: parts[1],
+                value: parseFloat(parts[2])
+            };
+        }
+        
+        // Helper function to extract CAN ID and Bit from Action (e.g., "Set Alert bit (0x138, Bit 1)")
+        function parseAction(actionString) {
+            const match = actionString.match(/\(0x([0-9a-fA-F]+),\s*Bit\s*(\d+)\)/);
+            if (!match) return null;
+            return {
+                canId: parseInt(match[1], 16),
+                bit: parseInt(match[2], 10)
+            };
+        }
+
+        function mockDecodeData(rawData) {
+            // Generates mock data consistent with the new spec format.
+            const decodedMessages = [];
+            let time = 0;
+            const endTime = 20.0; 
+
+            while (time < endTime) {
+                // MinCellVoltage (ID 0x18F): Drops below 2.8V from 5s-8s
+                const minV = (time >= 5 && time < 8) ? 2.70 : 3.50; 
+                decodedMessages.push({ Timestamp: time, CAN_ID: 0x18F, MinCellVoltage: minV, MaxCellVoltage: 4.0, PackCurrent: 10.0 });
+
+                // Action Signal (ID 0x138): Bit 1 (UV Alert) sets to 1 from 6s-9s (1s delay)
+                const bit1_uvAlert = (time >= 6 && time < 9) ? 1 : 0; 
+                decodedMessages.push({ Timestamp: time, CAN_ID: 0x138, Bit1: bit1_uvAlert }); // Use "Bit1" based on mock action
+
+                // Debug Messages (ID 0x142 - 0x148, 0x152 - 0x155) - Mock constant zero status except for one spike
+                for (let i = 0x142; i <= 0x148; i++) decodedMessages.push({ Timestamp: time, CAN_ID: i, DebugStatus: 0 });
+                for (let i = 0x152; i <= 0x155; i++) decodedMessages.push({ Timestamp: time, CAN_ID: i, DebugStatus: 0 });
+                
+                // Unexpected fault spike on 0x151 (Permanent Failure) at 15s
+                const permanentFault = (time >= 15 && time < 15.1) ? 1 : 0;
+                decodedMessages.push({ Timestamp: time, CAN_ID: 0x151, Status: permanentFault });
+
+
+                time += 0.01; 
+            }
+            return decodedMessages.sort((a, b) => a.Timestamp - b.Timestamp);
+        }
+
+        function checkConditionMet(value, operator, limit) {
+            if (operator === '<') return value < limit;
+            if (operator === '>') return value > limit;
+            if (operator === '=') return value === limit;
+            return false;
+        }
+
+        function runAnalysisLogic(decodedData, selectedTests) {
+            const results = [];
+            const unexpectedFaults = [];
+
+            // 1. Run Test Case Analysis
+            for (const testCase of selectedTests) {
+                const spec = SPEC_MAP[testCase] || SPEC_MAP["DEFAULT"];
+                const alarmCrit = parseCondition(spec["Alarm Condition"]);
+                const alarmAction = parseAction(spec["Alarm Action"]);
+                const alarmDelayMs = parseFloat(spec["Alarm Delay"]);
+                
+                let alarmConditionMetTime = null;
+                let alarmTriggeredTime = null;
+                let testPassed = false;
+                let alarmCount = 0;
+
+                // Only proceed if we could parse the critical components
+                if (!alarmCrit || !alarmAction) {
+                    results.push({ TestCase: testCase, OverallResult: "FAIL (Spec Missing)", reason: "Incomplete/Unparseable specification." });
+                    continue;
+                }
+
+                for (const row of decodedData) {
+                    // Check ALARM CONDITION on the Signal
+                    if (row.CAN_ID === alarmCrit.canId || row.hasOwnProperty(alarmCrit.signal)) {
+                        const signalValue = row[alarmCrit.signal];
+                        const conditionMet = checkConditionMet(signalValue, alarmCrit.operator, alarmCrit.value);
+
+                        if (conditionMet && alarmConditionMetTime === null) {
+                            alarmConditionMetTime = row.Timestamp;
+                        } else if (!conditionMet) {
+                            alarmConditionMetTime = null; 
+                        }
+                    }
+
+                    // Check ACTION (Alert/Fault Status)
+                    if (alarmConditionMetTime !== null) {
+                        const elapsed_time_ms = (row.Timestamp - alarmConditionMetTime) * 1000;
+
+                        if (elapsed_time_ms >= alarmDelayMs - 50) { 
+                            // MOCK: Check for the action CAN ID and the specific bit (using a mock field name like 'Bit1' for simplicity)
+                            const expectedFieldName = `Bit${alarmAction.bit}`;
+                            if (row.CAN_ID === alarmAction.canId && row.hasOwnProperty(expectedFieldName) && row[expectedFieldName] === 1) {
+                                if (alarmTriggeredTime === null) {
+                                    alarmTriggeredTime = row.Timestamp;
+                                    alarmCount++;
+                                    testPassed = true;
+                                    // For full analysis, we'd continue to monitor for recovery here
+                                    break; 
+                                }
+                            }
+                        }
+                    }
+                }
+
+                results.push({
+                    TestCase: testCase,
+                    OverallResult: testPassed ? "PASS" : "FAIL",
+                    AlarmCount: alarmCount,
+                    ConditionMetTime: alarmConditionMetTime !== null ? alarmConditionMetTime.toFixed(3) : 'N/A',
+                    AlarmTriggeredTime: alarmTriggeredTime !== null ? alarmTriggeredTime.toFixed(3) : 'N/A',
+                    ActualDelay_ms: testPassed ? ((alarmTriggeredTime - alarmConditionMetTime) * 1000).toFixed(1) : 'N/A',
+                    SpecDelay_ms: alarmDelayMs,
+                    Spec: spec // Pass the entire spec object
+                });
+            }
+
+            // 2. Monitor Unexpected Faults
+            for (const row of decodedData) {
+                if (MONITOR_CAN_IDS_HEX.includes(row.CAN_ID)) {
+                    // MOCK CHECK: Check for non-zero status bit on monitored IDs
+                    if (row.CAN_ID === 0x151 && row.Status === 1) { 
+                        unexpectedFaults.push({ Timestamp: row.Timestamp.toFixed(3), CAN_ID: '0x151', Fault: 'Permanent Failure Status Set' });
+                    } 
+                    if (row.CAN_ID >= 0x142 && row.CAN_ID <= 0x148 && row.DebugStatus === 1) {
+                         unexpectedFaults.push({ Timestamp: row.Timestamp.toFixed(3), CAN_ID: `0x${row.CAN_ID.toString(16).toUpperCase()}`, Fault: `Debug Status Bit Active` });
+                    }
+                }
+            }
+
+
+            return { results, unexpectedFaults };
+        }
+
+        // ======================================================================
+        // 4. MAIN EXECUTION AND REPORTING (Same as before)
+        // ======================================================================
+
+        async function runAnalysis() {
+            const rawFile = document.getElementById('rawDataFile').files[0];
+            const dbcFile = document.getElementById('dbcFile').files[0];
+            const selectedTests = getSelectedTests();
+            
+            document.getElementById('reportTestName').textContent = document.getElementById('categorySelect').value + ' Analysis';
+            document.getElementById('reportDate').textContent = new Date().toLocaleString();
+
+            document.getElementById('runAnalysisButton').disabled = true;
+
+            try {
+                displayStatus("Step 1/3: Parsing files (DBC parsing mocked)...", 'success');
+                
+                const rawData = await new Promise(resolve => {
+                    const reader = new FileReader();
+                    reader.onload = e => resolve(e.target.result);
+                    reader.readAsArrayBuffer(rawFile); 
+                });
+
+                const decodedData = mockDecodeData(rawData);
+                displayStatus(`Step 2/3: Decoded ${decodedData.length} mock messages. Running analysis logic...`, 'success');
+
+                const { results, unexpectedFaults } = runAnalysisLogic(decodedData, selectedTests);
+
+                displayReport(results, unexpectedFaults, decodedData);
+
+                displayStatus("Analysis Complete! Report generated below.", 'success');
+                document.getElementById('downloadReportButton').style.display = 'block';
+
+            } catch (error) {
+                console.error(error);
+                displayStatus(`An error occurred during analysis: ${error.message}`, 'error');
+                document.getElementById('downloadReportButton').style.display = 'none';
+
+            } finally {
+                checkReadiness();
+            }
+        }
+
+        function displayStatus(message, type) {
+            const statusDiv = document.getElementById('statusMessage');
+            statusDiv.textContent = message;
+            statusDiv.className = `alert-box alert-${type}`;
+            statusDiv.style.display = 'block';
+        }
+
+        function displayReport(results, unexpectedFaults, decodedData) {
+            document.getElementById('reportContainer').style.display = 'block';
+
+            // --- Summary Table ---
+            const summaryHTML = `
+                <h3>Summary Results</h3>
+                <table>
+                    <thead>
+                        <tr><th>Test Case</th><th>Overall Result</th><th>Spec Delay (ms)</th><th>Observed Delay (ms)</th><th>Alarm Action</th></tr>
+                    </thead>
+                    <tbody>
+                        ${results.map(r => `
+                            <tr>
+                                <td>${r.TestCase}</td>
+                                <td><span class="${r.OverallResult === 'PASS' ? 'result-pass' : 'result-fail'}">${r.OverallResult}</span></td>
+                                <td>${r.SpecDelay_ms}</td>
+                                <td>${r.ActualDelay_ms}</td>
+                                <td>${r.Spec['Alarm Action']}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+            document.getElementById('summaryTable').innerHTML = summaryHTML;
+
+            // --- Detailed Results and Graphs ---
+            const detailedContainer = document.getElementById('detailedResults');
+            detailedContainer.innerHTML = '';
+            results.forEach((result, index) => {
+                const section = document.createElement('div');
+                section.className = 'analysis-section';
+                section.innerHTML = `
+                    <h4>Test: ${result.TestCase} (Result: ${result.OverallResult === 'PASS' ? '<span class="result-pass">PASS</span>' : '<span class="result-fail">FAIL</span>'})</h4>
+                    <p><strong>Alarm Condition:</strong> ${result.Spec['Alarm Condition']} | 
+                       <strong>Recovery Condition:</strong> ${result.Spec['Recovery Condition']}</p>
+                    <p><strong>Condition Met Time:</strong> ${result.ConditionMetTime} s | 
+                    <strong>Triggered Time:</strong> ${result.AlarmTriggeredTime} s | 
+                    <strong>Actual Delay:</strong> ${result.ActualDelay_ms} ms</p>
+                    <div style="width: 100%; height: 400px; margin-top: 15px;">
+                        <canvas id="chart-${index}"></canvas>
+                    </div>
+                `;
+                detailedContainer.appendChild(section);
+                drawChart(document.getElementById(`chart-${index}`), result, decodedData);
+            });
+
+            // --- Mandatory Faults ---
+            const faultContainer = document.getElementById('mandatoryFaults');
+            if (unexpectedFaults.length > 0) {
+                const faultTableHTML = `
+                    <p style="color:red; font-weight:bold;">${unexpectedFaults.length} unexpected fault events found on monitored IDs.</p>
+                    <table>
+                        <thead><tr><th>Timestamp (s)</th><th>CAN ID</th><th>Fault Details</th></tr></thead>
+                        <tbody>
+                            ${unexpectedFaults.map(f => `
+                                <tr style="background-color:#ffebeb;">
+                                    <td>${f.Timestamp}</td>
+                                    <td>${f.CAN_ID}</td>
+                                    <td>${f.Fault}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                `;
+                faultContainer.innerHTML = faultTableHTML;
+            } else {
+                faultContainer.innerHTML = `<p class="alert-box alert-success">No unexpected faults detected on the mandatory monitored CAN IDs.</p>`;
+            }
+        }
+
+        function drawChart(canvas, result, decodedData) {
+            const spec = result.Spec;
+            const crit = parseCondition(spec["Alarm Condition"]);
+
+            if (!crit) return;
+            
+            if (canvas.chart) canvas.chart.destroy(); 
+
+            const signalData = decodedData.filter(d => d.hasOwnProperty(crit.signal));
+            
+            const labels = signalData.map(d => d.Timestamp.toFixed(2));
+            const dataPoints = signalData.map(d => d[crit.signal]);
+
+            const ctx = canvas.getContext('2d');
+            canvas.chart = new Chart(ctx, { 
+                type: 'line',
+                data: {
+                    labels: labels,
+                    datasets: [{
+                        label: crit.signal,
+                        data: dataPoints,
+                        borderColor: '#3498db',
+                        backgroundColor: 'rgba(52, 152, 219, 0.2)',
+                        borderWidth: 1,
+                        pointRadius: 0
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false, 
+                    scales: {
+                        x: { title: { display: true, text: 'Time (s)' } },
+                        y: { 
+                            title: { display: true, text: crit.signal },
+                            annotations: {
+                                lines: [{
+                                    type: 'line',
+                                    mode: 'horizontal',
+                                    scaleID: 'y',
+                                    value: crit.value,
+                                    borderColor: 'red',
+                                    borderWidth: 2,
+                                    label: { content: 'Alarm Limit', enabled: true, position: 'start' }
+                                }]
+                            }
+                        }
+                    },
+                    plugins: {
+                        title: { display: true, text: `${result.TestCase} Analysis` },
+                        legend: { display: false }
+                    }
+                }
+            });
+        }
+        
+        // --- PDF DOWNLOAD FUNCTIONALITY (Same as before) ---
+        function downloadReport() {
+            const { jsPDF } = window.jspdf;
+            const reportContainer = document.getElementById('reportContainer');
+            const downloadButton = document.getElementById('downloadReportButton');
+            
+            downloadButton.style.display = 'none';
+            displayStatus("Generating PDF Report...", 'success');
+
+            html2canvas(reportContainer, { 
+                scale: 2, 
+                useCORS: true 
+            }).then(canvas => {
+                const imgData = canvas.toDataURL('image/png');
+                const pdf = new jsPDF('p', 'mm', 'a4');
+                
+                const imgWidth = 210; 
+                const pageHeight = 295; 
+                const imgHeight = canvas.height * imgWidth / canvas.width;
+                let heightLeft = imgHeight;
+                let position = 0;
+
+                pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
+                heightLeft -= pageHeight;
+
+                while (heightLeft >= 0) {
+                    position = heightLeft - imgHeight;
+                    pdf.addPage();
+                    pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
+                    heightLeft -= pageHeight;
+                }
+                
+                const projectName = document.getElementById('projectSelect').value;
+                const category = document.getElementById('categorySelect').value;
+                const fileName = `${projectName}_${category}_BMS_Report.pdf`;
+
+                pdf.save(fileName);
+                
+                downloadButton.style.display = 'block';
+                displayStatus("PDF successfully generated and downloaded.", 'success');
+
+            }).catch(error => {
+                console.error("PDF generation error:", error);
+                downloadButton.style.display = 'block';
+                displayStatus("Error generating PDF. Check console for details.", 'error');
+            });
+        }
+    </script>
+</body>
+</html>
